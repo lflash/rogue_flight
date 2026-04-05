@@ -8,7 +8,15 @@ add_subdirectory(../3d_engine engine)
 
 add_executable(rogue_flight
     src/main.cpp
+    src/flight/ship.cpp
 )
 
 target_link_libraries(rogue_flight PRIVATE engine)
 target_include_directories(rogue_flight PRIVATE src)
+
+# Copy assets next to the binary
+add_custom_command(TARGET rogue_flight POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        ${CMAKE_CURRENT_SOURCE_DIR}/assets
+        $<TARGET_FILE_DIR:rogue_flight>/assets
+)
