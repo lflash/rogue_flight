@@ -44,25 +44,14 @@ uniform vec3  u_mat_ambient;
 uniform vec3  u_mat_diffuse;
 uniform vec3  u_mat_specular;
 uniform float u_mat_shininess;
-// sun (point)
-uniform vec3  u_point_light_pos;
-uniform vec3  u_point_light_colour;
-uniform float u_point_light_intensity;
-uniform float u_point_light_k0;
-uniform float u_point_light_k1;
-uniform float u_point_light_k2;
-// fill (directional, opposite side)
+// sun (directional — star is far enough that rays are parallel)
+uniform vec3  u_dir_light_dir;
+uniform vec3  u_dir_light_colour;
+uniform float u_dir_light_intensity;
+// fill (directional, opposite side — simulates space scatter)
 uniform vec3  u_fill_dir;
 uniform vec3  u_fill_colour;
 uniform float u_fill_intensity;
-
-vec3 blinn_phong(vec3 N, vec3 V, vec3 L, vec3 col, float intensity) {
-    vec3 H = normalize(L + V);
-    // Half-Lambert: remap diffuse dot from [-1,1]→[0,1] — softens the terminator
-    float diff = dot(N, L) * 0.5 + 0.5;
-    float spec = pow(max(dot(N, H), 0.0), u_mat_shininess);
-    return (diff * u_mat_diffuse + spec * u_mat_specular) * col * intensity;
-}
 
 void main() {
     vec3 N = normalize(v_world_normal);
@@ -71,18 +60,18 @@ void main() {
     // Ambient
     vec3 c = u_mat_ambient;
 
-    // Sun (point light)
-    vec3  d    = u_point_light_pos - v_world_pos;
-    float dist = length(d);
-    float att  = 1.0 / (u_point_light_k0
-                      + u_point_light_k1 * dist
-                      + u_point_light_k2 * dist * dist);
-    c += blinn_phong(N, V, d / dist,
-                     u_point_light_colour, u_point_light_intensity * att);
+    // Sun — standard Blinn-Phong
+    vec3  L_sun = normalize(-u_dir_light_dir);
+    vec3  H_sun = normalize(L_sun + V);
+    float diff  = max(dot(N, L_sun), 0.0);
+    float spec  = pow(max(dot(N, H_sun), 0.0), u_mat_shininess);
+    c += (diff * u_mat_diffuse + spec * u_mat_specular)
+         * u_dir_light_colour * u_dir_light_intensity;
 
-    // Fill light (no specular — just softens shadow side)
-    float fill_diff = dot(N, normalize(-u_fill_dir)) * 0.5 + 0.5;
-    c += fill_diff * u_mat_diffuse * u_fill_colour * u_fill_intensity;
+    // Fill — diffuse only, no specular, softens the shadow side
+    vec3  L_fill = normalize(-u_fill_dir);
+    float fill_d = max(dot(N, L_fill), 0.0);
+    c += fill_d * u_mat_diffuse * u_fill_colour * u_fill_intensity;
 
     out_colour = vec4(c, 1.0);
 }
@@ -183,21 +172,20 @@ int main() {
     rock_mesh.set_instances(ibuf);
 
     // ── Sun (point light source) ──────────────────────────────────────────
-    glm::vec3 sun_pos   = {180.f, 60.f, 120.f};
+    // Sun direction — treat as very distant star, so directional not point
+    glm::vec3 sun_pos   = {180.f, 60.f, 120.f}; // used for marker position + fill direction
     glm::vec3 sun_color = {1.0f, 0.92f, 0.7f};
 
-    // Dim cool fill from opposite the sun — simulates interplanetary scatter
-    glm::vec3 fill_dir    = -glm::normalize(sun_pos); // points away from sun
-    glm::vec3 fill_colour = {0.25f, 0.35f, 0.55f};    // cool blue
-    float     fill_intensity = 0.18f;
-
-    engine::PointLight sun_light;
-    sun_light.position  = sun_pos;
+    // Directional sun — consistent illumination across the whole scene
+    engine::DirectionalLight sun_light;
+    sun_light.direction = glm::normalize(sun_pos); // points FROM sun toward scene
     sun_light.colour    = sun_color;
-    sun_light.intensity = 6000.f;
-    sun_light.constant  = 1.f;
-    sun_light.linear    = 0.007f;
-    sun_light.quadratic = 0.0002f;
+    sun_light.intensity = 0.9f;
+
+    // Dim cool fill from opposite the sun — softens shadow side
+    glm::vec3 fill_dir       = glm::normalize(sun_pos); // same dir, shader negates
+    glm::vec3 fill_colour    = {0.2f, 0.28f, 0.45f};    // cool blue
+    float     fill_intensity = 0.22f;
 
     // ── Materials ─────────────────────────────────────────────────────────
     engine::Material hull;
@@ -270,7 +258,7 @@ int main() {
         renderer.clear({0.0f, 0.0f, 0.015f, 1.0f});
 
         auto set_lights = [&](engine::Shader& sh) {
-            sun_light.apply(sh);
+            sun_light.apply(sh);                      // sets u_dir_light_*
             sh.set("u_fill_dir",       fill_dir);
             sh.set("u_fill_colour",    fill_colour);
             sh.set("u_fill_intensity", fill_intensity);
