@@ -104,12 +104,16 @@ void main() { gl_Position = u_projection * u_view * u_model * vec4(a_pos, 1.0); 
 static const char* EMISSIVE_FRAG = R"glsl(
 #version 330 core
 out vec4 out_colour;
-uniform vec3 u_colour;
-void main() { out_colour = vec4(u_colour, 1.0); }
+uniform vec3  u_colour;
+uniform float u_alpha;
+void main() { out_colour = vec4(u_colour, u_alpha); }
 )glsl";
 
+// ── Game state ─────────────────────────────────────────────────────────────
+enum class GameState { PLAYING, WIN, LOSE };
+
 // ── Input ──────────────────────────────────────────────────────────────────
-struct Input { float pitch, yaw, roll, throttle; bool fire; };
+struct Input { float pitch, yaw, roll, throttle; bool fire; bool restart; };
 static Input read_input() {
     const Uint8* k = SDL_GetKeyboardState(nullptr);
     return {
@@ -117,7 +121,8 @@ static Input read_input() {
         (k[SDL_SCANCODE_A]      ? 1.f  : 0.f) + (k[SDL_SCANCODE_D]    ? -1.f : 0.f),
         (k[SDL_SCANCODE_Q]      ? -1.f : 0.f) + (k[SDL_SCANCODE_E]    ?  1.f : 0.f),
         (k[SDL_SCANCODE_LSHIFT] ? 1.f  : 0.f) + (k[SDL_SCANCODE_LCTRL]? -1.f : 0.f),
-        k[SDL_SCANCODE_SPACE] != 0
+        k[SDL_SCANCODE_SPACE] != 0,
+        k[SDL_SCANCODE_R]     != 0
     };
 }
 
@@ -199,21 +204,32 @@ int main() {
     rock_mat.specular  = {0.05f, 0.05f, 0.05f};
     rock_mat.shininess = 6.f;
 
-    // ── Player ─────────────────────────────────────────────────────────────
-    flight::Ship player;
-    float player_health = 100.f;
-    float fire_timer    = 0.f;
+    // ── Overlay quad (for win/lose screen) ────────────────────────────────
+    auto quad = engine::Mesh::fullscreen_quad();
 
-    // ── Enemy ──────────────────────────────────────────────────────────────
-    ai::Enemy enemy;
+    // ── Mutable game state (all declared before reset lambda) ──────────────
+    flight::Ship           player;
+    float                  player_health = 100.f;
+    float                  fire_timer    = 0.f;
+    ai::Enemy              enemy;
+    combat::ProjectilePool projectiles;
+    glm::vec3              cam_pos    = {0.f, 2.f, -8.f};
+    glm::vec3              cam_target = {0.f, 0.f,  0.f};
+    GameState              state      = GameState::PLAYING;
+
     enemy.ship.position = {0.f, 5.f, 60.f};
 
-    // ── Projectiles ────────────────────────────────────────────────────────
-    combat::ProjectilePool projectiles;
-
-    // ── Chase camera ───────────────────────────────────────────────────────
-    glm::vec3 cam_pos    = {0.f, 2.f, -8.f};
-    glm::vec3 cam_target = {0.f, 0.f,  0.f};
+    auto reset = [&]() {
+        player              = flight::Ship{};
+        player_health       = 100.f;
+        fire_timer          = 0.f;
+        enemy               = ai::Enemy{};
+        enemy.ship.position = {0.f, 5.f, 60.f};
+        for (auto& p : projectiles) p.active = false;
+        cam_pos    = {0.f, 2.f, -8.f};
+        cam_target = {0.f, 0.f,  0.f};
+        state      = GameState::PLAYING;
+    };
 
     const float DT   = 1.f / 60.f;
     Uint32 prev_time = SDL_GetTicks();
@@ -230,51 +246,62 @@ int main() {
         float t = now / 1000.f;
         auto in = read_input();
 
-        while (accum >= DT) {
-            // Player
-            if (player_health > 0.f)
+        // Restart
+        if (in.restart && state != GameState::PLAYING)
+            reset();
+
+        if (state == GameState::PLAYING) {
+            while (accum >= DT) {
+                // Player
                 player.update(DT, in.pitch, in.yaw, in.roll, in.throttle);
 
-            // Player fire
-            fire_timer -= DT;
-            if (in.fire && fire_timer <= 0.f && player_health > 0.f) {
-                projectiles.fire(
-                    player.position + player.forward() * 2.5f,
-                    player.forward() * 120.f + player.velocity,
-                    2.5f, 25.f, true
-                );
-                fire_timer = 0.15f; // ~6 shots/sec
-            }
+                // Player fire
+                fire_timer -= DT;
+                if (in.fire && fire_timer <= 0.f) {
+                    projectiles.fire(
+                        player.position + player.forward() * 2.5f,
+                        player.forward() * 120.f + player.velocity,
+                        2.5f, 25.f, true
+                    );
+                    fire_timer = 0.15f;
+                }
 
-            // Enemy AI
-            glm::vec3 proj_pos, proj_vel;
-            if (!enemy.dead) {
-                bool fired = enemy.update(DT, player.position, proj_pos, proj_vel);
-                if (fired)
-                    projectiles.fire(proj_pos, proj_vel, 2.5f, 20.f, false);
-            }
+                // Enemy AI
+                glm::vec3 proj_pos, proj_vel;
+                if (!enemy.dead) {
+                    bool fired = enemy.update(DT, player.position, proj_pos, proj_vel);
+                    if (fired)
+                        projectiles.fire(proj_pos, proj_vel, 2.5f, 20.f, false);
+                }
 
-            // Projectiles
-            projectiles.update(DT);
+                // Projectiles
+                projectiles.update(DT);
 
-            // ── Hit detection (sphere collision) ───────────────────────────
-            constexpr float SHIP_RADIUS = 2.5f;
-            for (auto& p : projectiles) {
-                if (!p.active) continue;
-                if (p.from_player && !enemy.dead) {
-                    if (glm::length(p.position - enemy.ship.position) < SHIP_RADIUS) {
-                        enemy.take_damage(p.damage);
-                        p.active = false;
-                    }
-                } else if (!p.from_player && player_health > 0.f) {
-                    if (glm::length(p.position - player.position) < SHIP_RADIUS) {
-                        player_health -= p.damage;
-                        p.active = false;
+                // Hit detection
+                constexpr float SHIP_RADIUS = 2.5f;
+                for (auto& p : projectiles) {
+                    if (!p.active) continue;
+                    if (p.from_player && !enemy.dead) {
+                        if (glm::length(p.position - enemy.ship.position) < SHIP_RADIUS) {
+                            enemy.take_damage(p.damage);
+                            p.active = false;
+                        }
+                    } else if (!p.from_player) {
+                        if (glm::length(p.position - player.position) < SHIP_RADIUS) {
+                            player_health -= p.damage;
+                            p.active = false;
+                        }
                     }
                 }
-            }
 
-            accum -= DT;
+                // State transitions
+                if (enemy.dead)           state = GameState::WIN;
+                if (player_health <= 0.f) state = GameState::LOSE;
+
+                accum -= DT;
+            }
+        } else {
+            accum = 0.f; // drain accumulator while paused
         }
 
         // ── Asteroid transforms ────────────────────────────────────────────
@@ -345,6 +372,7 @@ int main() {
                                            : glm::vec3(1.0f, 0.35f, 0.1f); // orange
             emit_shader.use();
             emit_shader.set("u_colour", col);
+            emit_shader.set("u_alpha",  1.f);
             renderer.draw(cube_mesh, emit_shader, m, camera.view(), camera.projection());
         }
 
@@ -353,8 +381,29 @@ int main() {
         sun_model = glm::scale(sun_model, glm::vec3(8.f));
         emit_shader.use();
         emit_shader.set("u_colour", sun_color * 1.8f);
+        emit_shader.set("u_alpha",  1.f);
         renderer.draw(cube_mesh, emit_shader, sun_model,
                       camera.view(), camera.projection());
+
+        // ── Win / lose overlay ─────────────────────────────────────────────
+        if (state != GameState::PLAYING) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glDisable(GL_DEPTH_TEST);
+
+            glm::vec3 overlay_col = (state == GameState::WIN)
+                                    ? glm::vec3(0.1f, 0.6f, 0.1f)   // green
+                                    : glm::vec3(0.6f, 0.05f, 0.05f); // red
+            emit_shader.use();
+            emit_shader.set("u_colour", overlay_col);
+            emit_shader.set("u_alpha",  0.55f);
+            // fullscreen quad doesn't use MVP — pass identities
+            glm::mat4 I(1.f);
+            renderer.draw(quad, emit_shader, I, I, I);
+
+            glEnable(GL_DEPTH_TEST);
+            glDisable(GL_BLEND);
+        }
 
         window.swap();
     }
