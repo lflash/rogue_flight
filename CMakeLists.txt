@@ -9,6 +9,8 @@ add_subdirectory(../3d_engine engine)
 add_executable(rogue_flight
     src/main.cpp
     src/flight/ship.cpp
+    src/combat/projectile.cpp
+    src/ai/enemy.cpp
 )
 
 target_link_libraries(rogue_flight PRIVATE engine)
