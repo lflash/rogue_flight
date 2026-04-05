@@ -1,6 +1,7 @@
 #include <engine/window.h>
 #include <engine/shader.h>
 #include <engine/camera.h>
+#include <engine/mesh.h>
 #include <engine/obj_loader.h>
 #include <engine/instance_buffer.h>
 #include <engine/renderer.h>
@@ -17,6 +18,7 @@
 #include "flight/ship.h"
 #include "combat/projectile.h"
 #include "ai/enemy.h"
+#include "world/sector_map.h"
 
 // ── Shaders ────────────────────────────────────────────────────────────────
 
@@ -109,20 +111,28 @@ uniform float u_alpha;
 void main() { out_colour = vec4(u_colour, u_alpha); }
 )glsl";
 
-// ── Game state ─────────────────────────────────────────────────────────────
-enum class GameState { PLAYING, WIN, LOSE };
-
 // ── Input ──────────────────────────────────────────────────────────────────
-struct Input { float pitch, yaw, roll, throttle; bool fire; bool restart; };
+struct Input {
+    float pitch, yaw, roll, throttle;
+    bool fire;
+    bool confirm;   // Enter — confirm map selection
+    bool nav_up;    // Up arrow — cycle selection up
+    bool nav_down;  // Down arrow — cycle selection down
+    bool restart;   // R — restart run
+};
+
 static Input read_input() {
     const Uint8* k = SDL_GetKeyboardState(nullptr);
     return {
-        (k[SDL_SCANCODE_W]      ? 1.f  : 0.f) + (k[SDL_SCANCODE_S]    ? -1.f : 0.f),
-        (k[SDL_SCANCODE_A]      ? 1.f  : 0.f) + (k[SDL_SCANCODE_D]    ? -1.f : 0.f),
-        (k[SDL_SCANCODE_Q]      ? -1.f : 0.f) + (k[SDL_SCANCODE_E]    ?  1.f : 0.f),
-        (k[SDL_SCANCODE_LSHIFT] ? 1.f  : 0.f) + (k[SDL_SCANCODE_LCTRL]? -1.f : 0.f),
-        k[SDL_SCANCODE_SPACE] != 0,
-        k[SDL_SCANCODE_R]     != 0
+        (k[SDL_SCANCODE_W]      ? 1.f  : 0.f) + (k[SDL_SCANCODE_S]     ? -1.f : 0.f),
+        (k[SDL_SCANCODE_A]      ? 1.f  : 0.f) + (k[SDL_SCANCODE_D]     ? -1.f : 0.f),
+        (k[SDL_SCANCODE_Q]      ? -1.f : 0.f) + (k[SDL_SCANCODE_E]     ?  1.f : 0.f),
+        (k[SDL_SCANCODE_LSHIFT] ? 1.f  : 0.f) + (k[SDL_SCANCODE_LCTRL] ? -1.f : 0.f),
+        k[SDL_SCANCODE_SPACE]  != 0,
+        k[SDL_SCANCODE_RETURN] != 0,
+        k[SDL_SCANCODE_UP]     != 0,
+        k[SDL_SCANCODE_DOWN]   != 0,
+        k[SDL_SCANCODE_R]      != 0,
     };
 }
 
@@ -132,6 +142,9 @@ struct Rock {
     float orbit_r, orbit_spd, orbit_phase, orbit_tilt, spin_spd, scale;
 };
 static const int NUM_ROCKS = 500;
+
+// ── Game states ────────────────────────────────────────────────────────────
+enum class GameState { PLAYING, SECTOR_MAP, LOSE, RUN_COMPLETE };
 
 int main() {
     auto window = engine::Window::create("Rogue Flight", 1280, 720);
@@ -144,7 +157,9 @@ int main() {
 
     auto ship_mesh = engine::load_obj("assets/models/ship.obj");
     auto rock_mesh = engine::load_obj("assets/models/rock.obj");
-    auto cube_mesh = engine::load_obj("assets/models/rock.obj"); // projectile + sun marker
+    auto node_mesh = engine::load_obj("assets/models/rock.obj"); // map nodes
+
+    auto quad = engine::Mesh::fullscreen_quad();
 
     // ── Asteroids ──────────────────────────────────────────────────────────
     std::mt19937 rng(17);
@@ -204,32 +219,55 @@ int main() {
     rock_mat.specular  = {0.05f, 0.05f, 0.05f};
     rock_mat.shininess = 6.f;
 
-    // ── Overlay quad (for win/lose screen) ────────────────────────────────
-    auto quad = engine::Mesh::fullscreen_quad();
+    // ── Mutable run state ──────────────────────────────────────────────────
+    world::SectorMap  sector_map;
+    flight::Ship      player;
+    float             player_health = 100.f;
+    float             fire_timer    = 0.f;
+    std::vector<ai::Enemy>      enemies;
+    combat::ProjectilePool      projectiles;
+    glm::vec3 cam_pos    = {0.f, 2.f, -8.f};
+    glm::vec3 cam_target = {0.f, 0.f,  0.f};
+    GameState state      = GameState::PLAYING;
 
-    // ── Mutable game state (all declared before reset lambda) ──────────────
-    flight::Ship           player;
-    float                  player_health = 100.f;
-    float                  fire_timer    = 0.f;
-    ai::Enemy              enemy;
-    combat::ProjectilePool projectiles;
-    glm::vec3              cam_pos    = {0.f, 2.f, -8.f};
-    glm::vec3              cam_target = {0.f, 0.f,  0.f};
-    GameState              state      = GameState::PLAYING;
-
-    enemy.ship.position = {0.f, 5.f, 60.f};
-
-    auto reset = [&]() {
-        player              = flight::Ship{};
-        player_health       = 100.f;
-        fire_timer          = 0.f;
-        enemy               = ai::Enemy{};
-        enemy.ship.position = {0.f, 5.f, 60.f};
+    // Spawn enemies for the current sector node
+    auto spawn_encounter = [&]() {
+        enemies.clear();
+        int n = sector_map.enemy_count();
+        for (int i = 0; i < n; ++i) {
+            ai::Enemy e;
+            // Spread enemies around the arena
+            float angle = (float)i / n * 6.28f;
+            e.ship.position = {
+                std::cos(angle) * 50.f,
+                (i % 2 == 0 ? 1.f : -1.f) * 8.f,
+                std::sin(angle) * 50.f
+            };
+            // Stagger fire timers so they don't all shoot at once
+            e.fire_timer = i * 0.4f;
+            enemies.push_back(e);
+        }
         for (auto& p : projectiles) p.active = false;
-        cam_pos    = {0.f, 2.f, -8.f};
-        cam_target = {0.f, 0.f,  0.f};
-        state      = GameState::PLAYING;
     };
+
+    auto start_run = [&]() {
+        sector_map    = world::SectorMap::generate(SDL_GetTicks());
+        player        = flight::Ship{};
+        player_health = 100.f;
+        fire_timer    = 0.f;
+        cam_pos       = {0.f, 2.f, -8.f};
+        cam_target    = {0.f, 0.f,  0.f};
+        state         = GameState::PLAYING;
+        spawn_encounter();
+    };
+
+    start_run();
+
+    // ── Navigation key edge detection ─────────────────────────────────────
+    bool prev_confirm  = false;
+    bool prev_nav_up   = false;
+    bool prev_nav_down = false;
+    bool prev_restart  = false;
 
     const float DT   = 1.f / 60.f;
     Uint32 prev_time = SDL_GetTicks();
@@ -243,19 +281,25 @@ int main() {
         prev_time = now;
         accum = std::min(accum, 0.25f);
 
-        float t = now / 1000.f;
-        auto in = read_input();
+        float t   = now / 1000.f;
+        auto  in  = read_input();
 
-        // Restart
-        if (in.restart && state != GameState::PLAYING)
-            reset();
+        // Edge-detected map navigation
+        bool pressed_confirm  = in.confirm  && !prev_confirm;
+        bool pressed_nav_up   = in.nav_up   && !prev_nav_up;
+        bool pressed_nav_down = in.nav_down && !prev_nav_down;
+        bool pressed_restart  = in.restart  && !prev_restart;
+        prev_confirm  = in.confirm;
+        prev_nav_up   = in.nav_up;
+        prev_nav_down = in.nav_down;
+        prev_restart  = in.restart;
 
+        // ── State machine ──────────────────────────────────────────────────
         if (state == GameState::PLAYING) {
+
             while (accum >= DT) {
-                // Player
                 player.update(DT, in.pitch, in.yaw, in.roll, in.throttle);
 
-                // Player fire
                 fire_timer -= DT;
                 if (in.fire && fire_timer <= 0.f) {
                     projectiles.fire(
@@ -266,42 +310,67 @@ int main() {
                     fire_timer = 0.15f;
                 }
 
-                // Enemy AI
-                glm::vec3 proj_pos, proj_vel;
-                if (!enemy.dead) {
-                    bool fired = enemy.update(DT, player.position, proj_pos, proj_vel);
-                    if (fired)
-                        projectiles.fire(proj_pos, proj_vel, 2.5f, 20.f, false);
+                for (auto& e : enemies) {
+                    if (e.dead) continue;
+                    glm::vec3 pp, pv;
+                    if (e.update(DT, player.position, pp, pv))
+                        projectiles.fire(pp, pv, 2.5f, 20.f, false);
                 }
 
-                // Projectiles
                 projectiles.update(DT);
 
-                // Hit detection
-                constexpr float SHIP_RADIUS = 2.5f;
+                constexpr float R = 2.5f;
                 for (auto& p : projectiles) {
                     if (!p.active) continue;
-                    if (p.from_player && !enemy.dead) {
-                        if (glm::length(p.position - enemy.ship.position) < SHIP_RADIUS) {
-                            enemy.take_damage(p.damage);
-                            p.active = false;
+                    if (p.from_player) {
+                        for (auto& e : enemies) {
+                            if (e.dead) continue;
+                            if (glm::length(p.position - e.ship.position) < R) {
+                                e.take_damage(p.damage);
+                                p.active = false;
+                                break;
+                            }
                         }
-                    } else if (!p.from_player) {
-                        if (glm::length(p.position - player.position) < SHIP_RADIUS) {
+                    } else {
+                        if (glm::length(p.position - player.position) < R) {
                             player_health -= p.damage;
                             p.active = false;
                         }
                     }
                 }
 
-                // State transitions
-                if (enemy.dead)           state = GameState::WIN;
-                if (player_health <= 0.f) state = GameState::LOSE;
+                bool all_dead = true;
+                for (auto& e : enemies) if (!e.dead) { all_dead = false; break; }
+
+                if (all_dead)           state = GameState::SECTOR_MAP;
+                if (player_health <= 0) state = GameState::LOSE;
 
                 accum -= DT;
             }
+
+        } else if (state == GameState::SECTOR_MAP) {
+
+            accum = 0.f;
+            auto avail = sector_map.available();
+            if (!avail.empty()) {
+                if (pressed_nav_up)
+                    sector_map.selected = (sector_map.selected + 1) % (int)avail.size();
+                if (pressed_nav_down)
+                    sector_map.selected = ((sector_map.selected - 1) + (int)avail.size()) % (int)avail.size();
+                if (pressed_confirm) {
+                    sector_map.advance(avail[sector_map.selected]);
+                    if (sector_map.run_complete()) {
+                        state = GameState::RUN_COMPLETE;
+                    } else {
+                        spawn_encounter();
+                        state = GameState::PLAYING;
+                    }
+                }
+            }
+
         } else {
-            accum = 0.f; // drain accumulator while paused
+            accum = 0.f;
+            if (pressed_restart) start_run();
         }
 
         // ── Asteroid transforms ────────────────────────────────────────────
@@ -331,11 +400,11 @@ int main() {
         auto camera = engine::Camera::perspective(70.f, window.aspect(), 0.05f, 5000.f);
         camera.look_at(cam_pos, cam_target, player.up());
 
-        // ── Render ─────────────────────────────────────────────────────────
         glViewport(0, 0, window.width(), window.height());
+
+        // ── Render: scene (always drawn as background) ─────────────────────
         renderer.clear({0.0f, 0.0f, 0.015f, 1.0f});
 
-        // Asteroids
         inst_shader.use();
         inst_shader.set("u_view_pos", cam_pos);
         rock_mat.apply(inst_shader);
@@ -343,7 +412,6 @@ int main() {
         renderer.draw_instanced(rock_mesh, inst_shader, NUM_ROCKS,
                                 camera.view(), camera.projection());
 
-        // Player ship
         if (player_health > 0.f) {
             shader.use();
             shader.set("u_view_pos", cam_pos);
@@ -353,51 +421,110 @@ int main() {
                           camera.view(), camera.projection());
         }
 
-        // Enemy ship
-        if (!enemy.dead) {
+        for (auto& e : enemies) {
+            if (e.dead) continue;
             shader.use();
             shader.set("u_view_pos", cam_pos);
             enemy_hull.apply(shader);
             set_lights(shader);
-            renderer.draw(ship_mesh, shader, enemy.ship.model_matrix(),
+            renderer.draw(ship_mesh, shader, e.ship.model_matrix(),
                           camera.view(), camera.projection());
         }
 
-        // Projectiles — small bright cubes
         for (auto& p : projectiles) {
             if (!p.active) continue;
-            glm::mat4 m = glm::translate(glm::mat4(1.f), p.position);
-            m = glm::scale(m, glm::vec3(0.12f));
-            glm::vec3 col = p.from_player ? glm::vec3(0.4f, 0.9f, 1.0f)  // cyan
-                                           : glm::vec3(1.0f, 0.35f, 0.1f); // orange
+            glm::mat4 m = glm::scale(glm::translate(glm::mat4(1.f), p.position),
+                                     glm::vec3(0.12f));
+            glm::vec3 col = p.from_player ? glm::vec3(0.4f, 0.9f, 1.0f)
+                                           : glm::vec3(1.0f, 0.35f, 0.1f);
             emit_shader.use();
             emit_shader.set("u_colour", col);
             emit_shader.set("u_alpha",  1.f);
-            renderer.draw(cube_mesh, emit_shader, m, camera.view(), camera.projection());
+            renderer.draw(rock_mesh, emit_shader, m, camera.view(), camera.projection());
         }
 
         // Sun marker
-        glm::mat4 sun_model = glm::translate(glm::mat4(1.f), sun_pos);
-        sun_model = glm::scale(sun_model, glm::vec3(8.f));
-        emit_shader.use();
-        emit_shader.set("u_colour", sun_color * 1.8f);
-        emit_shader.set("u_alpha",  1.f);
-        renderer.draw(cube_mesh, emit_shader, sun_model,
-                      camera.view(), camera.projection());
+        {
+            glm::mat4 sm = glm::scale(glm::translate(glm::mat4(1.f), sun_pos), glm::vec3(8.f));
+            emit_shader.use();
+            emit_shader.set("u_colour", sun_color * 1.8f);
+            emit_shader.set("u_alpha",  1.f);
+            renderer.draw(node_mesh, emit_shader, sm, camera.view(), camera.projection());
+        }
 
-        // ── Win / lose overlay ─────────────────────────────────────────────
-        if (state != GameState::PLAYING) {
+        // ── Render: sector map overlay ─────────────────────────────────────
+        if (state == GameState::SECTOR_MAP) {
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glDisable(GL_DEPTH_TEST);
 
-            glm::vec3 overlay_col = (state == GameState::WIN)
-                                    ? glm::vec3(0.1f, 0.6f, 0.1f)   // green
-                                    : glm::vec3(0.6f, 0.05f, 0.05f); // red
+            // Dark background overlay
             emit_shader.use();
-            emit_shader.set("u_colour", overlay_col);
+            emit_shader.set("u_colour", glm::vec3(0.f));
+            emit_shader.set("u_alpha",  0.72f);
+            glm::mat4 I(1.f);
+            renderer.draw(quad, emit_shader, I, I, I);
+
+            glEnable(GL_DEPTH_TEST);
+            glDisable(GL_BLEND);
+
+            // Draw nodes using orthographic projection
+            float aspect = window.aspect();
+            glm::mat4 ortho = glm::ortho(-10.f * aspect, 10.f * aspect,
+                                         -10.f, 10.f, -10.f, 10.f);
+            glm::mat4 ortho_view(1.f);
+
+            auto avail = sector_map.available();
+
+            for (int i = 0; i < (int)sector_map.nodes.size(); ++i) {
+                auto& n = sector_map.nodes[i];
+                glm::vec3 pos3 = {n.map_pos.x, n.map_pos.y, 0.f};
+
+                bool is_current   = (i == sector_map.current);
+                bool is_available = std::find(avail.begin(), avail.end(), i) != avail.end();
+                bool is_selected  = is_available &&
+                    (avail[sector_map.selected] == i);
+
+                glm::vec3 col;
+                float     scale;
+                if (is_current) {
+                    col = {0.3f, 0.6f, 1.0f};  // blue = you are here
+                    scale = 0.5f;
+                } else if (is_selected) {
+                    col   = {0.2f + 0.3f * std::sin(t * 4.f), 1.0f, 0.3f}; // pulsing green
+                    scale = 0.55f;
+                } else if (is_available) {
+                    col = {0.1f, 0.7f, 0.2f};  // green = reachable
+                    scale = 0.45f;
+                } else if (n.visited) {
+                    col = {0.3f, 0.3f, 0.3f};  // grey = visited
+                    scale = 0.35f;
+                } else {
+                    col = {0.15f, 0.15f, 0.2f}; // dark = unknown
+                    scale = 0.35f;
+                }
+
+                glm::mat4 m = glm::scale(glm::translate(glm::mat4(1.f), pos3),
+                                         glm::vec3(scale));
+                emit_shader.use();
+                emit_shader.set("u_colour", col);
+                emit_shader.set("u_alpha",  1.f);
+                renderer.draw(node_mesh, emit_shader, m, ortho_view, ortho);
+            }
+        }
+
+        // ── End-state overlay ──────────────────────────────────────────────
+        if (state == GameState::LOSE || state == GameState::RUN_COMPLETE) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glDisable(GL_DEPTH_TEST);
+
+            glm::vec3 col = (state == GameState::RUN_COMPLETE)
+                            ? glm::vec3(0.1f, 0.6f, 0.1f)
+                            : glm::vec3(0.6f, 0.05f, 0.05f);
+            emit_shader.use();
+            emit_shader.set("u_colour", col);
             emit_shader.set("u_alpha",  0.55f);
-            // fullscreen quad doesn't use MVP — pass identities
             glm::mat4 I(1.f);
             renderer.draw(quad, emit_shader, I, I, I);
 

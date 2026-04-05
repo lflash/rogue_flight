@@ -11,6 +11,7 @@ add_executable(rogue_flight
     src/flight/ship.cpp
     src/combat/projectile.cpp
     src/ai/enemy.cpp
+    src/world/sector_map.cpp
 )
 
 target_link_libraries(rogue_flight PRIVATE engine)
