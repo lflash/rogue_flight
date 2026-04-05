@@ -123,7 +123,7 @@ static Input read_input() {
     const Uint8* k = SDL_GetKeyboardState(nullptr);
     return {
         (k[SDL_SCANCODE_W] ? 1.f : 0.f) + (k[SDL_SCANCODE_S] ? -1.f : 0.f),
-        (k[SDL_SCANCODE_A] ? -1.f : 0.f) + (k[SDL_SCANCODE_D] ? 1.f : 0.f),
+        (k[SDL_SCANCODE_A] ? 1.f : 0.f) + (k[SDL_SCANCODE_D] ? -1.f : 0.f),
         (k[SDL_SCANCODE_Q] ? -1.f : 0.f) + (k[SDL_SCANCODE_E] ? 1.f : 0.f),
         (k[SDL_SCANCODE_LSHIFT] ? 1.f : 0.f) + (k[SDL_SCANCODE_LCTRL] ? -1.f : 0.f)
     };
