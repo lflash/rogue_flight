@@ -11,9 +11,11 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <SDL2/SDL.h>
 #include <vector>
+#include <array>
 #include <random>
 #include <cmath>
 #include <algorithm>
+#include <cstdio>
 
 #include "flight/ship.h"
 #include "combat/projectile.h"
@@ -111,6 +113,26 @@ uniform float u_alpha;
 void main() { out_colour = vec4(u_colour, u_alpha); }
 )glsl";
 
+// HUD shader — ignores model/view/proj; positions quads directly in NDC
+static const char* HUD_VERT = R"glsl(
+#version 330 core
+layout(location = 0) in vec3 a_pos;
+uniform vec2 u_ndc_pos;   // bottom-left corner in NDC [-1,1]
+uniform vec2 u_ndc_size;  // width/height in NDC units
+void main() {
+    vec2 p = u_ndc_pos + (a_pos.xy + 1.0) * 0.5 * u_ndc_size;
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+)glsl";
+
+static const char* HUD_FRAG = R"glsl(
+#version 330 core
+out vec4 out_colour;
+uniform vec3  u_colour;
+uniform float u_alpha;
+void main() { out_colour = vec4(u_colour, u_alpha); }
+)glsl";
+
 // ── Input ──────────────────────────────────────────────────────────────────
 struct Input {
     float pitch, yaw, roll, throttle;
@@ -146,6 +168,59 @@ static const int NUM_ROCKS = 500;
 // ── Game states ────────────────────────────────────────────────────────────
 enum class GameState { PLAYING, SECTOR_MAP, LOSE, RUN_COMPLETE };
 
+// ── Pixel font: 5×7 bitmaps ────────────────────────────────────────────────
+// Bit 4 = leftmost column, bit 0 = rightmost. Row 0 = top row.
+struct GlyphBitmap { uint8_t rows[7]; };
+static GlyphBitmap pixel_glyph(char c) {
+    switch (c) {
+    case 'P': return {{0b11110,0b10001,0b10001,0b11110,0b10000,0b10000,0b10000}};
+    case 'R': return {{0b11110,0b10001,0b10001,0b11110,0b10100,0b10010,0b10001}};
+    case 'E': return {{0b11111,0b10000,0b10000,0b11110,0b10000,0b10000,0b11111}};
+    case 'S': return {{0b01111,0b10000,0b10000,0b01110,0b00001,0b00001,0b11110}};
+    case 'T': return {{0b11111,0b00100,0b00100,0b00100,0b00100,0b00100,0b00100}};
+    case 'O': return {{0b01110,0b10001,0b10001,0b10001,0b10001,0b10001,0b01110}};
+    case 'W': return {{0b10001,0b10001,0b10001,0b10101,0b10101,0b11011,0b01010}};
+    case 'N': return {{0b10001,0b11001,0b10101,0b10011,0b10001,0b10001,0b10001}};
+    case 'I': return {{0b01110,0b00100,0b00100,0b00100,0b00100,0b00100,0b01110}};
+    case 'B': return {{0b11110,0b10001,0b10001,0b11110,0b10001,0b10001,0b11110}};
+    case 'C': return {{0b01111,0b10000,0b10000,0b10000,0b10000,0b10000,0b01111}};
+    case 'D': return {{0b11110,0b10001,0b10001,0b10001,0b10001,0b10001,0b11110}};
+    case 'F': return {{0b11111,0b10000,0b10000,0b11110,0b10000,0b10000,0b10000}};
+    case 'G': return {{0b01111,0b10000,0b10000,0b10111,0b10001,0b10001,0b01111}};
+    case 'H': return {{0b10001,0b10001,0b10001,0b11111,0b10001,0b10001,0b10001}};
+    case 'J': return {{0b00111,0b00001,0b00001,0b00001,0b10001,0b10001,0b01110}};
+    case 'K': return {{0b10001,0b10010,0b10100,0b11000,0b10100,0b10010,0b10001}};
+    case 'L': return {{0b10000,0b10000,0b10000,0b10000,0b10000,0b10000,0b11111}};
+    case 'M': return {{0b10001,0b11011,0b10101,0b10001,0b10001,0b10001,0b10001}};
+    case 'Q': return {{0b01110,0b10001,0b10001,0b10001,0b10101,0b10011,0b01111}};
+    case 'U': return {{0b10001,0b10001,0b10001,0b10001,0b10001,0b10001,0b01110}};
+    case 'V': return {{0b10001,0b10001,0b10001,0b01010,0b01010,0b00100,0b00100}};
+    case 'X': return {{0b10001,0b10001,0b01010,0b00100,0b01010,0b10001,0b10001}};
+    case 'Y': return {{0b10001,0b10001,0b01010,0b00100,0b00100,0b00100,0b00100}};
+    case 'Z': return {{0b11111,0b00001,0b00010,0b00100,0b01000,0b10000,0b11111}};
+    case '-': return {{0b00000,0b00000,0b00000,0b01110,0b00000,0b00000,0b00000}};
+    case ':': return {{0b00000,0b00100,0b00100,0b00000,0b00100,0b00100,0b00000}};
+    case '0': return {{0b01110,0b10001,0b10011,0b10101,0b11001,0b10001,0b01110}};
+    case '1': return {{0b00100,0b01100,0b00100,0b00100,0b00100,0b00100,0b01110}};
+    case '2': return {{0b01110,0b10001,0b00001,0b00110,0b01000,0b10000,0b11111}};
+    case '3': return {{0b11110,0b00001,0b00001,0b01110,0b00001,0b00001,0b11110}};
+    case '4': return {{0b00010,0b00110,0b01010,0b10010,0b11111,0b00010,0b00010}};
+    case '5': return {{0b11111,0b10000,0b10000,0b11110,0b00001,0b00001,0b11110}};
+    case '6': return {{0b01110,0b10000,0b10000,0b11110,0b10001,0b10001,0b01110}};
+    case '7': return {{0b11111,0b00001,0b00010,0b00100,0b01000,0b01000,0b01000}};
+    case '8': return {{0b01110,0b10001,0b10001,0b01110,0b10001,0b10001,0b01110}};
+    case '9': return {{0b01110,0b10001,0b10001,0b01111,0b00001,0b00001,0b01110}};
+    default:  return {{0,0,0,0,0,0,0}}; // space / unknown
+    }
+}
+
+// ── Material drops ─────────────────────────────────────────────────────────
+struct MaterialDrop {
+    glm::vec3 position;
+    bool      active = false;
+};
+static constexpr int MAX_MAT_DROPS = 128;
+
 int main() {
     auto window = engine::Window::create("Rogue Flight", 1280, 720);
     engine::Renderer renderer;
@@ -154,6 +229,7 @@ int main() {
     auto shader      = engine::Shader::from_source(VERT,          FRAG);
     auto inst_shader = engine::Shader::from_source(INST_VERT,     FRAG);
     auto emit_shader = engine::Shader::from_source(EMISSIVE_VERT, EMISSIVE_FRAG);
+    auto hud_shader  = engine::Shader::from_source(HUD_VERT,      HUD_FRAG);
 
     auto ship_mesh = engine::load_obj("assets/models/ship.obj");
     auto rock_mesh = engine::load_obj("assets/models/rock.obj");
@@ -226,6 +302,8 @@ int main() {
     float             fire_timer    = 0.f;
     std::vector<ai::Enemy>      enemies;
     combat::ProjectilePool      projectiles;
+    std::array<MaterialDrop, MAX_MAT_DROPS> mat_drops{};
+    int               player_mats  = 0;
     glm::vec3 cam_pos    = {0.f, 2.f, -8.f};
     glm::vec3 cam_target = {0.f, 0.f,  0.f};
     GameState state      = GameState::PLAYING;
@@ -248,12 +326,14 @@ int main() {
             enemies.push_back(e);
         }
         for (auto& p : projectiles) p.active = false;
+        for (auto& d : mat_drops)   d.active = false;
     };
 
     auto start_run = [&]() {
         sector_map    = world::SectorMap::generate(SDL_GetTicks());
         player        = flight::Ship{};
         player_health = 100.f;
+        player_mats   = 0;
         fire_timer    = 0.f;
         cam_pos       = {0.f, 2.f, -8.f};
         cam_target    = {0.f, 0.f,  0.f};
@@ -326,8 +406,23 @@ int main() {
                         for (auto& e : enemies) {
                             if (e.dead) continue;
                             if (glm::length(p.position - e.ship.position) < R) {
+                                bool was_dead = e.dead;
                                 e.take_damage(p.damage);
                                 p.active = false;
+                                if (!was_dead && e.dead) {
+                                    // Drop 1-3 materials at death position
+                                    int drops = 1 + sector_map.nodes[sector_map.current].depth % 3;
+                                    for (int mi = 0; mi < drops; ++mi) {
+                                        for (auto& d : mat_drops) {
+                                            if (!d.active) {
+                                                d.position = e.ship.position + glm::vec3(
+                                                    randf(-3.f,3.f), randf(-3.f,3.f), randf(-3.f,3.f));
+                                                d.active = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
                                 break;
                             }
                         }
@@ -336,6 +431,15 @@ int main() {
                             player_health -= p.damage;
                             p.active = false;
                         }
+                    }
+                }
+
+                // Collect nearby material drops
+                for (auto& d : mat_drops) {
+                    if (!d.active) continue;
+                    if (glm::length(d.position - player.position) < 5.f) {
+                        d.active = false;
+                        ++player_mats;
                     }
                 }
 
@@ -402,6 +506,57 @@ int main() {
 
         glViewport(0, 0, window.width(), window.height());
 
+        // ── Shared 2D draw helpers ─────────────────────────────────────────
+        float W = (float)window.width(), H = (float)window.height();
+        glm::mat4 I(1.f);
+
+        auto hud_fill = [&](float px, float py, float pw, float ph,
+                            glm::vec3 c, float a = 1.f) {
+            glm::vec2 ndc_pos  = { px/W * 2.f - 1.f, py/H * 2.f - 1.f };
+            glm::vec2 ndc_size = { pw/W * 2.f,        ph/H * 2.f       };
+            hud_shader.use();
+            hud_shader.set("u_ndc_pos",  ndc_pos);
+            hud_shader.set("u_ndc_size", ndc_size);
+            hud_shader.set("u_colour",   c);
+            hud_shader.set("u_alpha",    a);
+            renderer.draw(quad, hud_shader, I, I, I);
+        };
+
+        auto hud_outline = [&](float px, float py, float pw, float ph,
+                               glm::vec3 c, float a = 1.f, float lw = 2.f) {
+            hud_fill(px,        py,        pw, lw, c, a);
+            hud_fill(px,        py+ph-lw,  pw, lw, c, a);
+            hud_fill(px,        py,        lw, ph, c, a);
+            hud_fill(px+pw-lw,  py,        lw, ph, c, a);
+        };
+
+        constexpr float FPS = 4.f, FGAP = 1.f, FINTER = 4.f;
+        constexpr float FCHAR_W = 5.f*(FPS+FGAP) - FGAP + FINTER;
+        constexpr float FCHAR_H = 7.f*(FPS+FGAP) - FGAP;
+
+        auto draw_text = [&](const char* str, float ox, float oy,
+                             glm::vec3 c, float a = 1.f) {
+            float x = ox;
+            for (const char* cp = str; *cp; ++cp) {
+                auto g = pixel_glyph(*cp);
+                for (int row = 0; row < 7; ++row) {
+                    float ry = oy + (6 - row) * (FPS + FGAP);
+                    for (int bit = 4; bit >= 0; --bit) {
+                        if (g.rows[row] & (1 << bit))
+                            hud_fill(x + (4 - bit) * (FPS + FGAP), ry, FPS, FPS, c, a);
+                    }
+                }
+                x += FCHAR_W;
+            }
+        };
+
+        auto world_to_screen = [&](glm::vec3 wp) -> glm::vec2 {
+            glm::vec4 clip = camera.projection() * camera.view() * glm::vec4(wp, 1.f);
+            if (clip.w <= 0.f) return { -9999.f, -9999.f };
+            glm::vec3 ndc = glm::vec3(clip) / clip.w;
+            return { (ndc.x * 0.5f + 0.5f) * W, (ndc.y * 0.5f + 0.5f) * H };
+        };
+
         // ── Render: scene (always drawn as background) ─────────────────────
         renderer.clear({0.0f, 0.0f, 0.015f, 1.0f});
 
@@ -443,6 +598,20 @@ int main() {
             renderer.draw(rock_mesh, emit_shader, m, camera.view(), camera.projection());
         }
 
+        // Material drops
+        for (auto& d : mat_drops) {
+            if (!d.active) continue;
+            glm::mat4 dm = glm::scale(
+                glm::rotate(
+                    glm::translate(glm::mat4(1.f), d.position),
+                    t * 2.f, glm::vec3(0.4f, 1.f, 0.3f)),
+                glm::vec3(0.18f));
+            emit_shader.use();
+            emit_shader.set("u_colour", glm::vec3(1.f, 0.75f, 0.1f));
+            emit_shader.set("u_alpha",  1.f);
+            renderer.draw(rock_mesh, emit_shader, dm, camera.view(), camera.projection());
+        }
+
         // Sun marker
         {
             glm::mat4 sm = glm::scale(glm::translate(glm::mat4(1.f), sun_pos), glm::vec3(8.f));
@@ -462,7 +631,6 @@ int main() {
             emit_shader.use();
             emit_shader.set("u_colour", glm::vec3(0.f));
             emit_shader.set("u_alpha",  0.72f);
-            glm::mat4 I(1.f);
             renderer.draw(quad, emit_shader, I, I, I);
 
             glEnable(GL_DEPTH_TEST);
@@ -511,6 +679,25 @@ int main() {
                 emit_shader.set("u_alpha",  1.f);
                 renderer.draw(node_mesh, emit_shader, m, ortho_view, ortho);
             }
+
+            // Keymap
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glDisable(GL_DEPTH_TEST);
+            {
+                const char* line1 = "UP DN - NAVIGATE";
+                const char* line2 = "ENTER - CONFIRM";
+                int n1 = 0, n2 = 0;
+                for (const char* p = line1; *p; ++p) ++n1;
+                for (const char* p = line2; *p; ++p) ++n2;
+                float w1 = n1 * FCHAR_W - FINTER;
+                float w2 = n2 * FCHAR_W - FINTER;
+                glm::vec3 dim = {0.55f, 0.55f, 0.55f};
+                draw_text(line1, W*0.5f - w1*0.5f, 44.f,                 dim, 0.85f);
+                draw_text(line2, W*0.5f - w2*0.5f, 44.f + FCHAR_H + 8.f, dim, 0.85f);
+            }
+            glEnable(GL_DEPTH_TEST);
+            glDisable(GL_BLEND);
         }
 
         // ── End-state overlay ──────────────────────────────────────────────
@@ -519,14 +706,90 @@ int main() {
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glDisable(GL_DEPTH_TEST);
 
-            glm::vec3 col = (state == GameState::RUN_COMPLETE)
+            glm::vec3 overlay_col = (state == GameState::RUN_COMPLETE)
                             ? glm::vec3(0.1f, 0.6f, 0.1f)
                             : glm::vec3(0.6f, 0.05f, 0.05f);
             emit_shader.use();
-            emit_shader.set("u_colour", col);
+            emit_shader.set("u_colour", overlay_col);
             emit_shader.set("u_alpha",  0.55f);
-            glm::mat4 I(1.f);
             renderer.draw(quad, emit_shader, I, I, I);
+
+            float text_w = 7.f * FCHAR_W - FINTER;
+            draw_text("PRESS R",
+                      W*0.5f - text_w*0.5f,
+                      H*0.5f - FCHAR_H*0.5f,
+                      {0.95f, 0.95f, 0.95f}, 0.95f);
+
+            glEnable(GL_DEPTH_TEST);
+            glDisable(GL_BLEND);
+        }
+
+        // ── HUD ────────────────────────────────────────────────────────────
+        if (state == GameState::PLAYING) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glDisable(GL_DEPTH_TEST);
+
+            // Health bar — bottom-left
+            constexpr float BAR_W = 200.f, BAR_H = 14.f, BAR_X = 14.f, BAR_Y = 14.f;
+            float hp_frac = std::max(0.f, player_health / 100.f);
+            glm::vec3 hp_col = glm::mix(glm::vec3(0.9f,0.15f,0.1f),
+                                        glm::vec3(0.15f,0.9f,0.2f), hp_frac);
+            hud_fill(BAR_X, BAR_Y, BAR_W,          BAR_H, {0.08f,0.08f,0.08f}, 0.70f);
+            hud_fill(BAR_X, BAR_Y, BAR_W * hp_frac,BAR_H, hp_col,              0.90f);
+            hud_outline(BAR_X, BAR_Y, BAR_W, BAR_H, {0.55f,0.55f,0.55f}, 0.80f);
+
+            // Speed bar — just above health bar
+            constexpr float SPD_Y = BAR_Y + BAR_H + 6.f;
+            constexpr float MAX_SPD = 60.f;
+            float spd_frac = std::min(1.f, glm::length(player.velocity) / MAX_SPD);
+            hud_fill(BAR_X, SPD_Y, BAR_W,             BAR_H, {0.08f,0.08f,0.08f}, 0.70f);
+            hud_fill(BAR_X, SPD_Y, BAR_W * spd_frac,  BAR_H, {0.2f,0.5f,1.0f},   0.90f);
+            hud_outline(BAR_X, SPD_Y, BAR_W, BAR_H, {0.55f,0.55f,0.55f}, 0.80f);
+
+            // Crosshair — screen centre
+            constexpr float ARM = 12.f, GAP = 6.f, THICK = 2.f;
+            float cx = W * 0.5f, cy = H * 0.5f;
+            glm::vec3 ch = {0.88f, 0.88f, 0.88f};
+            hud_fill(cx - THICK*0.5f, cy + GAP,       THICK, ARM,  ch, 0.85f); // up
+            hud_fill(cx - THICK*0.5f, cy - GAP - ARM, THICK, ARM,  ch, 0.85f); // down
+            hud_fill(cx + GAP,        cy - THICK*0.5f, ARM,  THICK,ch, 0.85f); // right
+            hud_fill(cx - GAP - ARM,  cy - THICK*0.5f, ARM,  THICK,ch, 0.85f); // left
+
+            // Enemy bracket + lead indicator — nearest living enemy
+            ai::Enemy* nearest = nullptr;
+            float nearest_dist = 1e9f;
+            for (auto& e : enemies) {
+                if (e.dead) continue;
+                float d = glm::length(e.ship.position - player.position);
+                if (d < nearest_dist) { nearest_dist = d; nearest = &e; }
+            }
+            if (nearest) {
+                glm::vec2 sp = world_to_screen(nearest->ship.position);
+                if (sp.x > 0.f && sp.x < W && sp.y > 0.f && sp.y < H) {
+                    constexpr float BW = 32.f, BH = 24.f;
+                    hud_outline(sp.x - BW*0.5f, sp.y - BH*0.5f, BW, BH,
+                                {1.f,0.3f,0.2f}, 0.90f);
+
+                    // Lead indicator: where to aim to intercept
+                    float travel = nearest_dist / 120.f;
+                    glm::vec3 lead = nearest->ship.position + nearest->ship.velocity * travel;
+                    glm::vec2 lsp = world_to_screen(lead);
+                    if (lsp.x > 0.f && lsp.x < W && lsp.y > 0.f && lsp.y < H) {
+                        constexpr float LS = 6.f;
+                        hud_fill(lsp.x - LS*0.5f, lsp.y - LS*0.5f, LS, LS,
+                                 {1.f,1.f,0.3f}, 0.85f);
+                    }
+                }
+            }
+
+            // Material count — bottom-right
+            char mat_buf[12];
+            std::snprintf(mat_buf, sizeof(mat_buf), "M:%d", player_mats);
+            int n_chars = 0;
+            for (const char* cp = mat_buf; *cp; ++cp) ++n_chars;
+            float mc_w = n_chars * FCHAR_W - FINTER;
+            draw_text(mat_buf, W - 14.f - mc_w, 14.f, {1.f, 0.75f, 0.1f}, 0.9f);
 
             glEnable(GL_DEPTH_TEST);
             glDisable(GL_BLEND);
